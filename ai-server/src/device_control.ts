@@ -1,4 +1,5 @@
 import http from 'http'
+import type { QuantMonitor } from './quant_monitor.js'
 import { resolveDisplayImageSource } from './media.js'
 
 export type StackChanToolName =
@@ -43,6 +44,7 @@ export type StackChanBridgeStatus = {
     cooldownRemainingMs?: number
     followupRunning?: boolean
     followupQueued?: number
+    sayQueued?: number
     pendingMcp?: number
     lastListenMode?: string
 }
@@ -275,12 +277,16 @@ export function registerDeviceSession(session: StackChanDeviceSession): () => vo
     }
 }
 
-export function startDeviceControlServer(port: number, host = '127.0.0.1'): void {
+export function startDeviceControlServer(port: number, host = '127.0.0.1', quant?: QuantMonitor): void {
     if (serverStarted) return
     serverStarted = true
 
     const server = http.createServer(async (req, res) => {
         const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        if (req.method === 'GET' && pathname === '/internal/quant/status') {
+            sendJson(res, 200, { success: true, result: quant?.status() ?? { enabled: false } })
+            return
+        }
         if (req.method === 'GET' && pathname === '/internal/status') {
             sendJson(res, 200, {
                 success: true,
@@ -304,6 +310,13 @@ export function startDeviceControlServer(port: number, host = '127.0.0.1'): void
             if (!isRecord(body)) {
                 sendJson(res, 400, { success: false, error: 'request body must be an object' })
                 return
+            }
+            if (pathname === '/internal/say' && quant) {
+                const result = quant.legacy(readSayText(body))
+                if (result) {
+                    sendJson(res, result.queued ? 202 : 200, { success: true, result })
+                    return
+                }
             }
             if (!activeSession) {
                 sendJson(res, 503, { success: false, error: 'No StackChan device is connected' })

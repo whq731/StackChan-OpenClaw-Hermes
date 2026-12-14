@@ -1,6 +1,9 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 require("dotenv/config");
+const quant_service_js_1 = require("./quant_service.js");
+const quant_data_js_1 = require("./quant_data.js");
+const quant_monitor_js_1 = require("./quant_monitor.js");
 const server_js_1 = require("./server.js");
 const device_control_js_1 = require("./device_control.js");
 const hermes_js_1 = require("./hermes.js");
@@ -37,9 +40,15 @@ async function warmHermes() {
     }
 }
 async function main() {
-    (0, device_control_js_1.startDeviceControlServer)(CONTROL_PORT, CONTROL_HOST);
+    const enabled = isEnabled(process.env.STACKCHAN_QUANT_ANALYTICS_ENABLED);
+    const quant = isEnabled(process.env.STACKCHAN_QUANT_ENABLED)
+        ? new quant_monitor_js_1.QuantMonitor(new quant_data_js_1.QuantReader(), 'logs/quant-state.json', Date.now, enabled) : undefined;
+    (0, device_control_js_1.startDeviceControlServer)(CONTROL_PORT, CONTROL_HOST, quant);
     await warmHermes();
-    (0, server_js_1.startServer)(PORT);
+    (0, server_js_1.startServer)(PORT, quant);
+    quant?.start();
+    if (quant && enabled)
+        (0, quant_service_js_1.startAnalysis)(quant);
 }
 void main().catch((error) => {
     console.error(`[server] startup failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);

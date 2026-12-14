@@ -106,6 +106,37 @@ function normalizeSpeechText(text) {
         .replace(/ *\n+ */g, '\n')
         .trim();
 }
+/**
+ * Strip Markdown *formatting markers* before the text is spoken aloud, so the
+ * TTS doesn't read literal syntax like "**bold**" as "星号 星号".
+ *
+ * Only removes paired emphasis/code/heading/list markers — it keeps the visible
+ * text inside. Common text (numbers, '*' used as multiplication) is untouched.
+ */
+function stripMarkdownForSpeech(text) {
+    let s = text
+        // fenced code blocks ```...``` / ~~~...~~~ → drop content (rare in speech, but if present we'd rather not read code)
+        .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/gu, ' ')
+        // code spans `x`  →  x
+        .replace(/`+([^`\n]+)`+/gu, '$1')
+        // bold / italic  **x**  *x*  (paired delimiters only, so '2*3' multiplication survives)
+        .replace(/\*\*([^*\n]+)\*\*/gu, '$1')
+        .replace(/(^|[\s(（【『])\*([^*\n]+)\*(?=$|[\s).，。！？!?、）】』,:：;；])/gu, '$1$2')
+        .replace(/__([^_\n]+)__/gu, '$1')
+        .replace(/(^|[\s(（【『])_([^_\n]+)_(?=$|[\s).，。！？!?、）】』,:：;；])/gu, '$1$2')
+        // headings  ## x  →  x
+        .replace(/^#{1,6}\s+/gmu, '')
+        // blockquote  > x  →  x
+        .replace(/^[ \t]*>[ \t]?/gmu, '')
+        // list bullets  - x  / * x  / + x  →  x
+        .replace(/^[ \t]*[-+*][ \t]+/gmu, '')
+        // stray backticks that survived the span rule
+        .replace(/`/gu, '')
+        // collapse whitespace left behind
+        .replace(/[ \t\f\v]+/g, ' ')
+        .trim();
+    return s;
+}
 function splitLongSegment(segment, maxChars) {
     if (segment.length <= maxChars)
         return [segment];
@@ -161,7 +192,10 @@ function splitStackChanSpeechText(text, config = SPEECH_SEGMENTATION_CONFIG, fal
     if (current.trim())
         rawSegments.push(current.trim());
     const segments = rawSegments.flatMap(segment => splitLongSegment(segment, config.segmentMaxChars));
-    return segments.filter(hasSpeakableText).slice(0, config.maxSegments);
+    return segments
+        .map(segment => stripMarkdownForSpeech(segment))
+        .filter(hasSpeakableText)
+        .slice(0, config.maxSegments);
 }
 // Segments consisting only of punctuation/whitespace (e.g. "：") make edge-tts return HTTP 500; skip them.
 function hasSpeakableText(segment) {
@@ -320,8 +354,9 @@ function isLikelyHallucinationTranscript(text) {
         : DEFAULT_STT_HALLUCINATION_PATTERNS;
     return patterns.some(pattern => normalized.includes(pattern.replace(/[\s，。]/g, '')));
 }
-function isMissingSttProviderError(message) {
-    return /No STT provider available/i.test(message);
+function isMissingSttProviderError(error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return /No\s+STT\s+provider\s+available/i.test(message);
 }
 function isStandbyPhrase(text) {
     if (STANDBY_PHRASES.length === 0)
@@ -407,6 +442,9 @@ class Session {
     followupQueue = [];
     followupRunning = false;
     sayQueue = [];
+    quant;
+    disconnectQuant;
+    turn = 0;
     sayRunning = false;
     // Set when the user dismissed the session with a standby phrase; while held,
     // broadcast-only say/followup playback does NOT auto-resume listening.
@@ -416,8 +454,19 @@ class Session {
     fastAckFailed = false;
     lastFastAckIndex = -1;
     closed = false;
+    // Echo guard: when TTS is played through the Mac speakers (local output), the
+    // robot's own microphone picks the audio up and the firmware mistakes it for a
+    // user interruption / wake word, sending `abort` or `listen:detect` mid-sentence.
+    // That flips ttsGeneration/state and kills playback halfway. While TTS is
+    // streaming we therefore swallow these signals — unless the same signal is
+    // repeated within the guard window, which means the user really wants to cut in.
+    ttsInterruptGuardEnabled;
+    ttsInterruptGuardWindowMs;
+    lastIgnoredInterruptKey = '';
+    lastIgnoredInterruptAt = 0;
     constructor(ws, deps = {}) {
         this.ws = ws;
+        this.quant = deps.quant;
         // Per-device backend selection: read binding from WS handshake (Device-Id header)
         // Falls back to devices.json default, then to env var for backwards compat
         const binding = deps.deviceBinding ?? { backend: (process.env.STACKCHAN_BACKEND ?? 'hermes'), agent_id: process.env.STACKCHAN_AGENT_ID ?? 'your-agent' };
@@ -461,6 +510,8 @@ class Session {
         this.transcribeWavFn = deps.transcribeWav ?? hermes_audio_js_1.transcribeWithHermes;
         this.synthesizeTextFn = deps.synthesizeText ?? hermes_audio_js_1.synthesizeWithHermes;
         this.postTtsCooldownMs = deps.postTtsCooldownMs ?? POST_TTS_COOLDOWN_MS;
+        this.ttsInterruptGuardEnabled = readEnvBool('STACKCHAN_TTS_INTERRUPT_GUARD', true);
+        this.ttsInterruptGuardWindowMs = readEnvInt('STACKCHAN_TTS_INTERRUPT_GUARD_WINDOW_MS', 2000, 0, 30000);
         this.localVadConfig = deps.localVadConfig ?? (0, local_vad_js_1.readLocalRmsVadConfig)();
         // Choosing STACKCHAN_VAD_ENGINE=silero implies local VAD on, even if
         // STACKCHAN_LOCAL_VAD_ENABLED was left unset.
@@ -491,7 +542,10 @@ class Session {
     close() {
         this.closed = true;
         this.followupQueue = [];
-        this.sayQueue = [];
+        this.disconnectQuant?.();
+        this.turn++;
+        for (const item of this.sayQueue.splice(0))
+            item.done?.(false);
         this.clearTimers();
         this.unregisterDeviceSession();
         this.streamingDecoder.dispose();
@@ -544,6 +598,7 @@ class Session {
             this.handleVadPayload(payload);
         }
         else {
+            this.emptyListenCount = 0;
             this.resetSilenceTimer();
         }
     }
@@ -594,8 +649,11 @@ class Session {
             this.preRollPcmChunks = this.pcmChunks.splice(0);
             this.localVad.reset();
             this.currentSpeechMs = 0;
+            this.dispatchQueued();
             return;
         }
+        if (!result.utteranceEnded && this.currentSpeechMs === 0)
+            this.dispatchQueued();
         if (result.utteranceEnded) {
             console.log(`[session ${this.sessionId}] vad silence ended speechMs=${result.speechMs} silenceMs=${result.silenceMs}`);
             this.triggerProcess('local-vad');
@@ -731,7 +789,10 @@ class Session {
         this.processingSource = reason;
         this.state = 'processing';
         this.setAutoLedState('thinking');
+        const turn = ++this.turn;
+        let missingSttProvider = false;
         this.process().catch(async (err) => {
+            missingSttProvider = isMissingSttProviderError(err);
             console.error(`[session ${this.sessionId}] process error:`, err);
             this.setAutoLedState('error');
             this.sendProcessingErrorAlert(err);
@@ -742,24 +803,50 @@ class Session {
                 this.sendProcessingErrorAlert(err);
             }
         }).finally(() => {
-            if (this.state === 'processing') {
-                if (this.shouldAutoResumeListening()) {
-                    this.state = 'idle';
-                    this.setAutoLedState('idle');
-                    if (Date.now() < this.cooldownUntil) {
-                        this.delayListeningUntilCooldownEnds('post-tts');
-                    }
-                    else {
-                        this.startListening('post-tts');
-                    }
-                }
-                else {
-                    this.state = 'idle';
-                    this.setAutoLedState('idle');
-                }
-            }
-            this.drainFollowupQueue();
+            if (this.turn === turn)
+                this.finishTurn('post-tts', !missingSttProvider);
         });
+    }
+    // Drain before rearming listen. Never discard a live capture, even during VAD pre-roll.
+    dispatchQueued() {
+        if (this.closed || this.state === 'processing' || this.followupRunning || this.sayRunning ||
+            (!this.sayQueue.length && !this.followupQueue.length))
+            return false;
+        if (this.state === 'listening') {
+            const capturing = this.shouldUseLocalVad()
+                ? this.currentSpeechMs > 0 || this.pcmChunks.length > 0 ||
+                    this.preRollPcmChunks.some(chunk => (0, local_vad_js_1.rmsNormalized)(chunk) >= this.localVadConfig.rmsThreshold)
+                : this.opusFrames.length > 0;
+            if (capturing)
+                return false;
+        }
+        while (this.sayQueue[0]?.valid && !this.sayQueue[0].valid())
+            this.sayQueue.shift()?.done?.(false);
+        if (!this.sayQueue.length && !this.followupQueue.length)
+            return false;
+        this.clearTimers();
+        this.resetCapture();
+        this.state = 'idle';
+        if (this.sayQueue.length)
+            this.drainSayQueue();
+        else
+            this.drainFollowupQueue();
+        return true;
+    }
+    finishTurn(source, resume = true) {
+        if (this.closed)
+            return;
+        const finished = this.state === 'processing';
+        if (finished) {
+            this.state = 'idle';
+            this.setAutoLedState('idle');
+        }
+        if (this.dispatchQueued() || !finished || !resume || this.standbyHold || !this.shouldAutoResumeListening())
+            return;
+        if (Date.now() < this.cooldownUntil)
+            this.delayListeningUntilCooldownEnds(source);
+        else
+            this.startListening(source);
     }
     shouldAutoResumeListening() {
         return AUTO_RESUME_LISTENING &&
@@ -775,27 +862,33 @@ class Session {
             console.log(`[session ${this.sessionId}] local vad disabled, using arrival-gap timeout`);
         }
         this.armMaxDurationTimer();
+        if (['short-speech', 'too-few-frames', 'empty-timeout'].includes(source))
+            this.dispatchQueued();
         console.log(`[session ${this.sessionId}] listening started (${source})`);
     }
     armMaxDurationTimer() {
         if (this.maxDurationTimer)
             clearTimeout(this.maxDurationTimer);
         this.maxDurationTimer = setTimeout(() => {
-            if (this.shouldUseLocalVad() && this.pcmChunks.length === 0 && this.currentSpeechMs === 0) {
+            // In arrival-gap mode no silence timer runs until the first frame arrives.
+            const empty = this.shouldUseLocalVad()
+                ? this.pcmChunks.length === 0 && this.currentSpeechMs === 0
+                : this.opusFrames.length === 0;
+            if (empty) {
                 this.emptyListenCount += 1;
                 // 無音空転が上限を超えたら、聞き続けるのをやめて待機 (idle) に戻す。
                 // 次の wake word / listen 開始で再度 activate される。
-                if (this.emptyListenCount > EMPTY_LISTEN_LIMIT) {
+                if (this.emptyListenCount >= EMPTY_LISTEN_LIMIT) {
                     console.log(`[session ${this.sessionId}] empty listen x${this.emptyListenCount} reached limit ${EMPTY_LISTEN_LIMIT}, returning to idle`);
                     this.emptyListenCount = 0;
                     this.state = 'idle';
                     this.setAutoLedState('idle');
                     this.resetCapture();
                     this.clearTimers();
+                    this.dispatchQueued();
                     return;
                 }
-                console.log(`[session ${this.sessionId}] max duration reached without VAD speech, restarting listen (empty x${this.emptyListenCount}/${EMPTY_LISTEN_LIMIT})`);
-                this.resetCapture();
+                console.log(`[session ${this.sessionId}] max duration reached without speech, restarting listen (empty x${this.emptyListenCount}/${EMPTY_LISTEN_LIMIT})`);
                 this.startListening('empty-timeout');
                 return;
             }
@@ -830,6 +923,9 @@ class Session {
                 },
             });
             console.log(`[session ${this.sessionId}] hello, protocol version=${this.version}`);
+            if (this.quant && !this.disconnectQuant) {
+                this.disconnectQuant = this.quant.connect((text, valid) => this.enqueueQuant(text, valid));
+            }
             if (BOOT_VOLUME > 0) {
                 void this.callRobotToolInternal('self.audio_speaker.set_volume', {
                     volume: BOOT_VOLUME,
@@ -861,6 +957,8 @@ class Session {
                     return;
                 }
                 // 外部からの新規ターン (wake word / listen start) は空転カウントをリセットする
+                if (this.shouldIgnoreInterruptDuringTts(isWakeWordStart ? 'wake' : 'listen'))
+                    return;
                 this.emptyListenCount = 0;
                 this.startListening(source);
             }
@@ -869,6 +967,8 @@ class Session {
             }
         }
         if (type === 'abort') {
+            if (this.shouldIgnoreInterruptDuringTts('abort'))
+                return;
             this.clearTimers();
             this.sendTtsStopOnce(this.ttsGeneration);
             this.ttsGeneration += 1;
@@ -878,7 +978,9 @@ class Session {
             this.resetCapture();
             this.resetBargeInDetector();
             this.followupQueue = [];
+            this.turn++;
             this.setAutoLedState('idle');
+            this.dispatchQueued();
             void this.hermes.interrupt().catch((error) => {
                 console.error(`[session ${this.sessionId}] Hermes interrupt error:`, error);
             });
@@ -917,7 +1019,7 @@ class Session {
         }
         const wavForStt = (0, audio_js_1.pcmToWav)(pcm, audio_js_1.INPUT_SAMPLE_RATE);
         const text = await (0, timing_js_1.withTiming)(`session:${this.sessionId}:stt`, () => this.transcribeWavFn(wavForStt), { pcmBytes: pcm.length });
-        console.log(`[session ${this.sessionId}] STT: "${text}"`);
+        console.log(`[session ${this.sessionId}] STT chars=${text.length}`);
         if (!text.trim()) {
             this.resumeListeningAfterIgnoredInput('empty-transcript');
             return;
@@ -942,7 +1044,6 @@ class Session {
         if (isStandbyPhrase(text)) {
             console.log(`[session ${this.sessionId}] standby phrase detected: "${text}"`);
             this.standbyHold = true;
-            this.state = 'idle';
             this.setAutoLedState('idle');
             this.clearTimers();
             this.resetCapture();
@@ -951,6 +1052,20 @@ class Session {
                 console.error(`[session ${this.sessionId}] standby ack speech failed:`, error);
             });
             return;
+        }
+        if (this.quant) {
+            const turn = this.turn;
+            const reply = await this.quant.answer(text);
+            if (this.closed || turn !== this.turn || this.state !== 'processing')
+                return;
+            if (reply) {
+                this.sendJson({ type: 'llm', emotion: 'neutral' });
+                const segments = splitStackChanSpeechText(reply, this.speechSegmentationConfig);
+                if (!await this.speakSegments(segments, 'tts.quant.answer') && this.state === 'processing') {
+                    this.sendJson({ type: 'alert', status: 'error', message: '本地语音暂不可用' });
+                }
+                return;
+            }
         }
         await this.trySpeakFastAck();
         // 2. Hermes LLM turn -> 3. Hermes TTS -> Opus -> device
@@ -969,13 +1084,7 @@ class Session {
         if (!cleanPrompt || this.closed)
             return;
         this.followupQueue.push(cleanPrompt);
-        if (this.state === 'listening') {
-            this.clearTimers();
-            this.resetCapture();
-            this.state = 'idle';
-            this.setAutoLedState('idle');
-        }
-        this.drainFollowupQueue();
+        this.dispatchQueued();
     }
     getBridgeStatus() {
         const cooldownRemainingMs = Math.max(0, this.cooldownUntil - Date.now());
@@ -1011,6 +1120,7 @@ class Session {
             cooldownRemainingMs,
             followupRunning: this.followupRunning,
             followupQueued: this.followupQueue.length,
+            sayQueued: this.sayQueue.length,
             pendingMcp: this.pendingMcp.size,
             lastListenMode: this.lastListenMode,
         };
@@ -1021,6 +1131,7 @@ class Session {
         const prompt = this.followupQueue.shift();
         if (!prompt)
             return;
+        const turn = ++this.turn;
         this.followupRunning = true;
         this.state = 'processing';
         this.setAutoLedState('thinking');
@@ -1036,20 +1147,10 @@ class Session {
             }
         }).finally(() => {
             this.followupRunning = false;
-            if (this.state === 'processing') {
-                this.state = 'idle';
-                this.setAutoLedState('idle');
-                if (this.shouldAutoResumeListening()) {
-                    if (Date.now() < this.cooldownUntil) {
-                        this.delayListeningUntilCooldownEnds('post-followup');
-                    }
-                    else {
-                        this.startListening('post-followup');
-                    }
-                }
-            }
-            this.drainSayQueue();
-            this.drainFollowupQueue();
+            if (turn === this.turn)
+                this.finishTurn('post-followup');
+            else
+                this.dispatchQueued();
         });
     }
     async processFollowup(prompt) {
@@ -1068,42 +1169,34 @@ class Session {
         if (!clean || this.closed)
             return;
         this.sayQueue.push({ text: clean, emotion });
-        if (this.state === 'listening') {
-            this.clearTimers();
-            this.resetCapture();
-            this.state = 'idle';
-            this.setAutoLedState('idle');
-        }
-        this.drainSayQueue();
+        this.dispatchQueued();
+    }
+    enqueueQuant(text, valid) {
+        if (this.closed || !valid())
+            return Promise.resolve(false);
+        return new Promise(done => {
+            this.sayQueue.push({ text, valid, done });
+            this.dispatchQueued();
+        });
     }
     drainSayQueue() {
-        if (this.closed || this.sayRunning || this.followupRunning || this.state !== 'idle')
-            return;
         const item = this.sayQueue.shift();
         if (!item)
             return;
+        const turn = ++this.turn;
         this.sayRunning = true;
         this.state = 'processing';
         this.setAutoLedState('thinking');
-        this.processSay(item).catch((err) => {
+        this.processSay(item).then(sent => item.done?.(sent)).catch((err) => {
+            item.done?.(false);
             console.error(`[session ${this.sessionId}] say error:`, err);
             this.setAutoLedState('error');
         }).finally(() => {
             this.sayRunning = false;
-            if (this.state === 'processing') {
-                this.state = 'idle';
-                this.setAutoLedState('idle');
-                if (this.shouldAutoResumeListening() && !this.standbyHold) {
-                    if (Date.now() < this.cooldownUntil) {
-                        this.delayListeningUntilCooldownEnds('post-say');
-                    }
-                    else {
-                        this.startListening('post-say');
-                    }
-                }
-            }
-            this.drainFollowupQueue();
-            this.drainSayQueue();
+            if (turn === this.turn)
+                this.finishTurn('post-say');
+            else
+                this.dispatchQueued();
         });
     }
     async processSay(item) {
@@ -1112,8 +1205,9 @@ class Session {
         // Emotion is delivered via the standard llm message so the firmware updates the face.
         this.sendJson({ type: 'llm', emotion: item.emotion ?? 'neutral' });
         const segments = splitStackChanSpeechText(item.text, this.speechSegmentationConfig);
-        await this.speakSegments(segments, 'tts.say');
-        console.log(`[timing] done session:${this.sessionId}:say elapsed=${(0, timing_js_1.elapsedMs)(sayStartMs)}`);
+        const sent = await this.speakSegments(segments, item.valid ? 'tts.quant.say' : 'tts.say');
+        console.log(`[timing] done session:${this.sessionId}:say elapsed=${(0, timing_js_1.elapsedMs)(sayStartMs)} sent=${sent}`);
+        return sent;
     }
     async speakHermesReply(prompt, llmLabel, ttsLabel) {
         const hermesPrompt = stackChanVoicePrompt(prompt);
@@ -1209,7 +1303,7 @@ class Session {
         return reply;
     }
     async synthesizeSegment(speechText, label, leadSilenceMs = 0) {
-        const wav = await (0, timing_js_1.withTiming)(`session:${this.sessionId}:${label}.synthesize`, () => this.synthesizeTextFn(speechText), { textLength: speechText.length });
+        const wav = await (0, timing_js_1.withTiming)(`session:${this.sessionId}:${label}.synthesize`, () => this.synthesizeTextFn(speechText, label.startsWith('tts.quant.')), { textLength: speechText.length });
         if (leadSilenceMs > 0) {
             console.log(`[session ${this.sessionId}] tts preroll ${leadSilenceMs}ms`);
         }
@@ -1266,7 +1360,7 @@ class Session {
     }
     async speakSegments(segments, label) {
         if (segments.length === 0)
-            return;
+            return false;
         const playback = this.startTtsPlayback(label);
         try {
             await this.speakSegmentsInPlayback(playback, segments, label, 0);
@@ -1274,6 +1368,8 @@ class Session {
         finally {
             await this.finishTtsPlayback(playback);
         }
+        return !this.closed && !playback.interrupted && playback.streamedFrames > 0 &&
+            playback.segmentCount === segments.length && this.ttsGeneration === playback.generation;
     }
     startTtsPlayback(label) {
         const generation = this.ttsGeneration + 1;
@@ -1298,7 +1394,34 @@ class Session {
         };
     }
     isTtsPlaybackActive(playback) {
-        return this.state === 'processing' && this.ttsGeneration === playback.generation;
+        return !this.closed && this.state === 'processing' && this.ttsGeneration === playback.generation;
+    }
+    /**
+     * Decide whether an inbound interruption signal (`abort` / wake-word listen)
+     * should be swallowed while TTS is streaming.
+     *
+     * With local (Mac speaker) TTS output, the robot hears its own voice through
+     * the air and the firmware reports it as a user interruption, which used to
+     * truncate playback halfway. Repeat the same signal inside the guard window
+     * (e.g. pressing the button twice) to force a real interruption.
+     */
+    shouldIgnoreInterruptDuringTts(key) {
+        if (!this.ttsInterruptGuardEnabled)
+            return false;
+        if (!this.ttsStreaming)
+            return false;
+        if (this.state !== 'processing')
+            return false;
+        const now = Date.now();
+        if (this.lastIgnoredInterruptKey === key && now - this.lastIgnoredInterruptAt < this.ttsInterruptGuardWindowMs) {
+            this.lastIgnoredInterruptKey = '';
+            console.log(`[session ${this.sessionId}] interrupt ${key} during TTS repeated within ${this.ttsInterruptGuardWindowMs}ms; honoring it`);
+            return false;
+        }
+        this.lastIgnoredInterruptKey = key;
+        this.lastIgnoredInterruptAt = now;
+        console.log(`[session ${this.sessionId}] ignored interrupt ${key} during TTS playback (echo guard)`);
+        return true;
     }
     prefetchSegment(segment, label, index) {
         const promise = this.synthesizeSegment(segment, `${label}.segment${index}`);
@@ -1349,6 +1472,12 @@ class Session {
             console.error(`[session ${this.sessionId}] TTS synthesis failed for segment ${index}, skipping:`, synthErr);
             return;
         }
+        if (audio.opusFrames.length === 0)
+            return;
+        if (!this.isTtsPlaybackActive(playback)) {
+            playback.interrupted = true;
+            return;
+        }
         onFramesReady?.();
         const localPlayback = this.startLocalSegmentPlayback(playback, audio.wav);
         const leadSilenceFrames = Math.ceil(leadSilenceMs / audio_js_1.OUTPUT_FRAME_DURATION_MS);
@@ -1358,7 +1487,10 @@ class Session {
                 playback.interrupted = true;
                 break;
             }
-            this.sendBinary((0, audio_js_1.wrapOpusPayload)(frame, this.version));
+            if (!this.sendBinary((0, audio_js_1.wrapOpusPayload)(frame, this.version))) {
+                playback.interrupted = true;
+                break;
+            }
             playback.streamedFrames += 1;
             this.logTtsFrameMilestones(playback, frameIndex >= leadSilenceFrames);
             await new Promise(resolve => setTimeout(resolve, audio_js_1.OUTPUT_FRAME_DURATION_MS));
@@ -1388,7 +1520,10 @@ class Session {
                 playback.interrupted = true;
                 break;
             }
-            this.sendBinary((0, audio_js_1.wrapOpusPayload)(frame, this.version));
+            if (!this.sendBinary((0, audio_js_1.wrapOpusPayload)(frame, this.version))) {
+                playback.interrupted = true;
+                break;
+            }
             playback.streamedFrames += 1;
             this.logTtsFrameMilestones(playback, frameIndex >= leadSilenceFrames);
             await new Promise(resolve => setTimeout(resolve, audio_js_1.OUTPUT_FRAME_DURATION_MS));
@@ -1580,11 +1715,14 @@ class Session {
         }
     }
     sendBinary(data) {
+        if (this.closed || (this.ws.readyState !== undefined && this.ws.readyState !== 1))
+            return false;
         try {
             this.ws.send(data);
+            return true;
         }
         catch {
-            // 切断済みの場合は無視
+            return false;
         }
     }
 }

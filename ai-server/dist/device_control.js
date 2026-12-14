@@ -214,12 +214,16 @@ function registerDeviceSession(session) {
             activeSession = null;
     };
 }
-function startDeviceControlServer(port, host = '127.0.0.1') {
+function startDeviceControlServer(port, host = '127.0.0.1', quant) {
     if (serverStarted)
         return;
     serverStarted = true;
     const server = http_1.default.createServer(async (req, res) => {
         const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+        if (req.method === 'GET' && pathname === '/internal/quant/status') {
+            sendJson(res, 200, { success: true, result: quant?.status() ?? { enabled: false } });
+            return;
+        }
         if (req.method === 'GET' && pathname === '/internal/status') {
             sendJson(res, 200, {
                 success: true,
@@ -241,6 +245,13 @@ function startDeviceControlServer(port, host = '127.0.0.1') {
             if (!isRecord(body)) {
                 sendJson(res, 400, { success: false, error: 'request body must be an object' });
                 return;
+            }
+            if (pathname === '/internal/say' && quant) {
+                const result = quant.legacy(readSayText(body));
+                if (result) {
+                    sendJson(res, result.queued ? 202 : 200, { success: true, result });
+                    return;
+                }
             }
             if (!activeSession) {
                 sendJson(res, 503, { success: false, error: 'No StackChan device is connected' });

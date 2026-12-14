@@ -1,26 +1,19 @@
 import assert from 'node:assert/strict'
+import { promises as fs } from 'node:fs'
 import test from 'node:test'
-import { findPipeWireSinkId, readLocalTtsOutputConfig } from '../src/local_audio_output.js'
+import { readLocalTtsOutputConfig, resolveLocalTtsOutputTarget } from '../src/local_audio_output.js'
 
-test('findPipeWireSinkId resolves only an audio sink', () => {
-    const status = `PipeWire
+test('local TTS uses the Mac default output only when enabled and afplay is available', async (t) => {
+    const config = readLocalTtsOutputConfig({ STACKCHAN_LOCAL_TTS_OUTPUT_ENABLED: 'true' })
+    const access = t.mock.method(fs, 'access', async () => {})
+    assert.equal(await resolveLocalTtsOutputTarget({ ...config, enabled: false }), null)
+    assert.equal(access.mock.callCount(), 0)
 
-Audio
- ├─ Devices:
- │      48. Built-in Audio [alsa]
- ├─ Sinks:
- │      53. Built-in Audio Analog Stereo [vol: 0.50]
- │  *   72. JBL Flip 3 [vol: 0.35]
- ├─ Sources:
- │      51. C505 HD Webcam Mono [vol: 1.00]
+    assert.equal(await resolveLocalTtsOutputTarget(config), 'mac-default')
+    assert.equal(access.mock.calls[0].arguments[0], '/usr/bin/afplay')
 
-Video
- ├─ Sinks:
- │      99. JBL Flip 3 Camera
-`
-    assert.equal(findPipeWireSinkId(status, 'JBL Flip 3'), '72')
-    assert.equal(findPipeWireSinkId(status, '53'), '53')
-    assert.equal(findPipeWireSinkId(status, 'missing'), null)
+    access.mock.mockImplementation(async () => { throw new Error('afplay unavailable') })
+    assert.equal(await resolveLocalTtsOutputTarget(config), null)
 })
 
 test('readLocalTtsOutputConfig clamps local and fallback volumes', () => {
@@ -32,7 +25,7 @@ test('readLocalTtsOutputConfig clamps local and fallback volumes', () => {
     }), {
         enabled: true,
         targetName: 'Red speaker',
-        volume: 1.2,
+        volume: 1,
         fallbackM5Volume: 100,
     })
 })

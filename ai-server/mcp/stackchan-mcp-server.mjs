@@ -144,12 +144,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 const text = typeof args?.text === 'string' ? args.text.trim() : ''
                 if (!text) throw new Error('text is required')
                 const emotion = EMOTIONS.includes(args?.emotion) ? args.emotion : undefined
-                await controlFetch('/internal/say', {
+                const response = await controlFetch('/internal/say', {
                     method: 'POST',
                     headers: { 'content-type': 'application/json' },
                     body: JSON.stringify({ text, emotion }),
                 })
-                result = { spoken: true, text, emotion: emotion ?? 'neutral' }
+                result = response.result
                 break
             }
             case 'stackchan_followup': {

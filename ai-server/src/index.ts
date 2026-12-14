@@ -1,4 +1,7 @@
 import 'dotenv/config'
+import { startAnalysis } from './quant_service.js'
+import { QuantReader } from './quant_data.js'
+import { QuantMonitor } from './quant_monitor.js'
 import { startServer } from './server.js'
 import { startDeviceControlServer } from './device_control.js'
 import { HermesClient } from './hermes.js'
@@ -35,9 +38,14 @@ async function warmHermes(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-    startDeviceControlServer(CONTROL_PORT, CONTROL_HOST)
+    const enabled = isEnabled(process.env.STACKCHAN_QUANT_ANALYTICS_ENABLED)
+    const quant = isEnabled(process.env.STACKCHAN_QUANT_ENABLED)
+        ? new QuantMonitor(new QuantReader(), 'logs/quant-state.json', Date.now, enabled) : undefined
+    startDeviceControlServer(CONTROL_PORT, CONTROL_HOST, quant)
     await warmHermes()
-    startServer(PORT)
+    startServer(PORT, quant)
+    quant?.start()
+    if (quant && enabled) startAnalysis(quant)
 }
 
 void main().catch((error) => {

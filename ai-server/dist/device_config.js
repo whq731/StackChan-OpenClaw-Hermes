@@ -1,5 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.isRegisteredDevice = isRegisteredDevice;
 exports.getDeviceBinding = getDeviceBinding;
 exports.reloadConfig = reloadConfig;
 // device_config.ts — Per-device backend binding
@@ -34,6 +35,9 @@ function loadConfig() {
         };
     }
     return cachedConfig;
+}
+function isRegisteredDevice(deviceId) {
+    return !!deviceId && Object.hasOwn(loadConfig().devices, deviceId);
 }
 function getDeviceBinding(deviceId) {
     const config = loadConfig();

@@ -1,5 +1,7 @@
 # StackChan × OpenClaw × 量化播报 — 实施报告
 
+> 2026-12-14 更新。本机已启用免烧录方案，详见本地 PROJECT-BRIEF.md §1.6。监控内置在 `stackchan-ota`，由 `ai-server/.env` 的 `STACKCHAN_QUANT_ENABLED=true` 启用。`node scripts/quant_broadcaster.mjs` 现在仅查询运行状态。以下记录保留历史设计，原独立轮询与固件步骤已过时。
+
 > 日期：2026-09-02 ｜ 环境：Mac (Intel x64) / Node 24 / Python 3.14 ｜ 机器人：M5Stack CoreS3 (K151)
 > 目标：在 xiaozhi-esp32 体系固件上实现「量化系统主动推送 → 机器人开口说话 + 换表情」最小闭环，并作为 OpenClaw 的语音渠道。
 

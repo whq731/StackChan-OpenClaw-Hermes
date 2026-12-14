@@ -1,0 +1,2 @@
+# Install with .venv/bin/python, separate from the STT environment.
+edge-tts==7.4.2

@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
 import { inferStackChanEmotion, isIgnorableShortTranscript, isIgnorableTimeoutTranscript, readBargeInConfig, readEnvInt, readSpeechSegmentationConfig, readTurnControlConfig, Session, splitStackChanSpeechText } from '../src/session.ts'
@@ -12,6 +12,12 @@ class MockWebSocket {
         this.sent.push(data)
         this.onSend?.(data)
     }
+}
+
+function createSession(t: TestContext, ws: MockWebSocket, deps: ConstructorParameters<typeof Session>[1]): Session {
+    const session = new Session(ws as never, { registerDeviceSession: () => () => undefined, ...deps })
+    t.after(() => session.close())
+    return session
 }
 
 function jsonMessages(ws: MockWebSocket): Array<Record<string, unknown>> {
@@ -63,10 +69,9 @@ function dataBytesFromWav(wav: Buffer): number {
     return wav.length - 44
 }
 
-test('Session bridges audio turn through Hermes STT, LLM, TTS, and streams Opus back', async () => {
+test('Session bridges audio turn through Hermes STT, LLM, TTS, and streams Opus back', async (t) => {
     const ws = new MockWebSocket()
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         decodeOpusFrames: (frames) => {
             assert.equal(frames.length, 10)
             return Buffer.alloc(320)
@@ -109,16 +114,16 @@ test('Session bridges audio turn through Hermes STT, LLM, TTS, and streams Opus 
     assert.equal(llmMessages.at(-1)?.['emotion'], 'neutral')
     assert.ok(messages.some((msg) => msg['type'] === 'tts' && msg['state'] === 'sentence_start' && msg['text'] === 'やあ'))
     assert.deepEqual(ws.sent.filter(Buffer.isBuffer), [Buffer.from([1]), Buffer.from([2])])
-
-    session.close()
 })
 
-test('Session shows a short chat bubble when STT is not configured', async () => {
+test('Session shows a short chat bubble when STT is not configured', async (t) => {
     const ws = new MockWebSocket()
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
-        decodeOpusFrames: async () => Buffer.alloc(320),
+    let attempts = 0
+    const session = createSession(t, ws, {
+        postTtsCooldownMs: 0,
+        decodeOpusFrames: () => Buffer.alloc(320),
         transcribeWav: async () => {
+            if (++attempts > 1) return 'retry'
             throw new Error(
                 'No STT provider available. Install faster-whisper for free local transcription, configure HERMES_LOCAL_STT_COMMAND or install a local whisper CLI, set GROQ_API_KEY for free Groq Whisper, set MISTRAL_API_KEY for Mistral Voxtral Transcribe.',
             )
@@ -137,21 +142,63 @@ test('Session shows a short chat bubble when STT is not configured', async () =>
     for (let i = 0; i < 10; i++) session.handleMessage(Buffer.from([i]))
     session.handleMessage(JSON.stringify({ type: 'listen', state: 'stop' }))
 
-    await waitFor(() => jsonMessages(ws).some((msg) => msg['type'] === 'alert'))
+    await waitFor(() => jsonMessages(ws).some((msg) => msg['type'] === 'tts' && msg['state'] === 'stop'))
 
     const alert = jsonMessages(ws).find((msg) => msg['type'] === 'alert')
     assert.equal(alert?.['status'], 'HERMES AI ERROR')
-    assert.equal(alert?.['message'], 'HERMES AI server error: STT設定がありません。サーバー設定を確認してください。')
+    assert.equal(alert?.['message'], 'HERMES AI server error: STT server is not configured. Please check server settings.')
+    assert.equal(session.getBridgeStatus().state, 'idle')
 
-    session.close()
+    // A new wake word can retry without reconnecting the device.
+    session.handleMessage(JSON.stringify({ type: 'listen', state: 'detect', text: 'Hi StackChan' }))
+    session.handleMessage(Buffer.from([1]))
+    session.handleMessage(JSON.stringify({ type: 'listen', state: 'stop' }))
+    await waitFor(() => session.getBridgeStatus().readyForPrompt)
+    assert.ok(jsonMessages(ws).some((msg) => msg['type'] === 'stt' && msg['text'] === 'retry'))
+    assert.equal(attempts, 2)
 })
 
+test('Session resumes auto listening after a transient STT error', async (t) => {
+    const ws = new MockWebSocket()
+    const session = createSession(t, ws, {
+        postTtsCooldownMs: 0,
+        decodeOpusFrames: () => Buffer.alloc(320),
+        transcribeWav: async () => { throw new Error('STT endpoint failed: HTTP 503') },
+        synthesizeText: async () => Buffer.from('error wav'),
+        encodeWavToOpusFrames: () => [],
+    })
 
-test('Session speaks queued follow-up prompts when idle', async () => {
+    session.handleMessage(JSON.stringify({ type: 'hello', version: 1 }))
+    session.handleMessage(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }))
+    session.handleMessage(Buffer.from([1]))
+    session.handleMessage(JSON.stringify({ type: 'listen', state: 'stop' }))
+    await waitFor(() => session.getBridgeStatus().readyForPrompt)
+    assert.ok(jsonMessages(ws).some((msg) => msg['type'] === 'alert'))
+})
+
+test('Session limits empty recording windows without entering processing when VAD is disabled', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const ws = new MockWebSocket()
+    const session = createSession(t, ws, {
+        localVadConfig: { ...testVadConfig, enabled: false },
+    })
+    const { maxRecordingMs } = readTurnControlConfig()
+    session.handleMessage(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }))
+
+    t.mock.timers.tick(maxRecordingMs)
+    assert.equal(session.getBridgeStatus().state, 'listening')
+    t.mock.timers.tick(maxRecordingMs)
+    assert.equal(session.getBridgeStatus().state, 'idle')
+    assert.deepEqual(ledMcpMessages(ws).map((msg) => mcpParams(msg)['arguments']), [
+        { red: 0, green: 32, blue: 0 },
+        { red: 0, green: 0, blue: 0 },
+    ])
+})
+
+test('Session speaks queued follow-up prompts when idle', async (t) => {
     const ws = new MockWebSocket()
     let promptSeen = ''
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         hermes: {
             submitPrompt: async (prompt) => {
                 promptSeen = prompt
@@ -177,15 +224,15 @@ test('Session speaks queued follow-up prompts when idle', async () => {
     assert.equal(promptSeen, 'サブエージェントの結果を伝えて')
     assert.ok(jsonMessages(ws).some((msg) => msg['type'] === 'tts' && msg['state'] === 'sentence_start' && msg['text'] === '続報です。'))
     assert.deepEqual(ws.sent.filter(Buffer.isBuffer), [Buffer.from([9])])
-
-    session.close()
 })
 
-test('Session interrupts idle listening to speak a queued follow-up prompt', async () => {
+test('Session interrupts idle listening to speak a queued follow-up prompt', async (t) => {
     const ws = new MockWebSocket()
     let promptSeen = ''
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
+        // Provide a known silent frame. In arrival-gap mode an undecoded frame may be speech.
+        localVadConfig: testVadConfig,
+        decodeOpusFrame: () => pcm60ms(0),
         hermes: {
             submitPrompt: async (prompt) => {
                 promptSeen = prompt
@@ -214,8 +261,6 @@ test('Session interrupts idle listening to speak a queued follow-up prompt', asy
     assert.deepEqual(ws.sent.filter(Buffer.isBuffer), [Buffer.from([7])])
     await waitFor(() => session.getBridgeStatus().readyForPrompt)
     assert.equal(session.getBridgeStatus().state, 'listening')
-
-    session.close()
 })
 
 test('inferStackChanEmotion maps reply text to StackChan expressions', () => {
@@ -251,13 +296,12 @@ test('isIgnorableTimeoutTranscript ignores timeout-only backchannels', () => {
     assert.equal(isIgnorableTimeoutTranscript('短く返事して'), false)
 })
 
-test('Session resumes listening after an ignored short transcript', async () => {
+test('Session resumes listening after an ignored short transcript', async (t) => {
     const ws = new MockWebSocket()
     let llmCalled = false
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         localVadConfig: { ...testVadConfig, enabled: false },
-        decodeOpusFrames: async () => Buffer.alloc(320),
+        decodeOpusFrames: () => Buffer.alloc(320),
         transcribeWav: async () => 'うん',
         hermes: {
             submitPrompt: async () => {
@@ -279,7 +323,6 @@ test('Session resumes listening after an ignored short transcript', async () => 
     await waitFor(() => session.getBridgeStatus().readyForPrompt)
     assert.equal(session.getBridgeStatus().state, 'listening')
     assert.equal(llmCalled, false)
-    session.close()
 })
 
 test('readEnvInt uses fallback, parsed values, and clamping', () => {
@@ -329,11 +372,10 @@ test('readBargeInConfig and readSpeechSegmentationConfig clamp environment value
     })
 })
 
-test('Session forwards abort to Hermes interrupt and stops local capture state', async () => {
+test('Session forwards abort to Hermes interrupt and stops local capture state', async (t) => {
     const ws = new MockWebSocket()
     let interrupted = false
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         hermes: {
             submitPrompt: async () => 'unused',
             interrupt: async () => {
@@ -350,15 +392,12 @@ test('Session forwards abort to Hermes interrupt and stops local capture state',
     await waitFor(() => interrupted)
     session.handleMessage(Buffer.from([2]))
     assert.equal(ws.sent.filter(Buffer.isBuffer).length, 0)
-
-    session.close()
 })
 
-test('Session accepts wake word detect during post-TTS cooldown', async () => {
+test('Session accepts wake word detect during post-TTS cooldown', async (t) => {
     const ws = new MockWebSocket()
     let transcribeCount = 0
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         decodeOpusFrames: () => Buffer.alloc(320),
         transcribeWav: async () => `turn ${++transcribeCount}`,
         hermes: {
@@ -385,16 +424,13 @@ test('Session accepts wake word detect during post-TTS cooldown', async () => {
 
     await waitFor(() => jsonMessages(ws).filter((msg) => msg['type'] === 'stt').length === 2)
     assert.equal(transcribeCount, 2)
-
-    session.close()
 })
 
-test('Session delays auto listen start during post-TTS cooldown and drops cooldown audio', async () => {
+test('Session delays auto listen start during post-TTS cooldown and drops cooldown audio', async (t) => {
     const ws = new MockWebSocket()
     const decodedFrameCounts: number[] = []
     let transcribeCount = 0
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         postTtsCooldownMs: 40,
         decodeOpusFrames: (frames) => {
             decodedFrameCounts.push(frames.length)
@@ -425,14 +461,11 @@ test('Session delays auto listen start during post-TTS cooldown and drops cooldo
     await waitFor(() => jsonMessages(ws).filter((msg) => msg['type'] === 'stt').length === 2)
     assert.deepEqual(decodedFrameCounts, [10, 10])
     assert.equal(transcribeCount, 2)
-
-    session.close()
 })
 
-test('Session displays Hermes image media and strips image tags before TTS', async () => {
+test('Session displays Hermes image media and strips image tags before TTS', async (t) => {
     const ws = new MockWebSocket()
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         decodeOpusFrames: () => Buffer.alloc(320),
         transcribeWav: async () => '画像を見せて',
         hermes: {
@@ -481,8 +514,6 @@ test('Session displays Hermes image media and strips image tags before TTS', asy
         },
     )
     assert.ok(messages.some((msg) => msg['type'] === 'tts' && msg['state'] === 'sentence_start' && msg['text'] === 'こちらです'))
-
-    session.close()
 })
 
 test('splitStackChanSpeechText segments Japanese, strips media, bounds long text, and falls back for image-only replies', () => {
@@ -498,11 +529,10 @@ test('splitStackChanSpeechText segments Japanese, strips media, bounds long text
     }), ['あ'.repeat(20), 'あ'.repeat(20), 'あ'.repeat(5)])
 })
 
-test('Session synthesizes and streams TTS one sentence segment at a time', async () => {
+test('Session synthesizes and streams TTS one sentence segment at a time', async (t) => {
     const ws = new MockWebSocket()
     const synthesized: string[] = []
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         decodeOpusFrames: () => Buffer.alloc(320),
         transcribeWav: async () => '説明して',
         hermes: {
@@ -538,18 +568,15 @@ test('Session synthesizes and streams TTS one sentence segment at a time', async
         ['一つ目です。', '二つ目です！'],
     )
     assert.deepEqual(ws.sent.filter(Buffer.isBuffer), [Buffer.from([1]), Buffer.from([2])])
-
-    session.close()
 })
 
-test('Session prefetches the next TTS segment while streaming the current segment', async () => {
+test('Session prefetches the next TTS segment while streaming the current segment', async (t) => {
     const ws = new MockWebSocket()
     const events: string[] = []
     ws.onSend = (data) => {
         if (Buffer.isBuffer(data)) events.push(`frame:${data.toString('utf8')}`)
     }
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         decodeOpusFrames: () => Buffer.alloc(320),
         transcribeWav: async () => '説明して',
         hermes: {
@@ -574,15 +601,12 @@ test('Session prefetches the next TTS segment while streaming the current segmen
     await waitFor(() => events.includes('frame:one-a'))
     assert.ok(events.indexOf('synth:二つ目です！') < events.indexOf('frame:one-a'))
     await waitFor(() => jsonMessages(ws).some((msg) => msg['type'] === 'tts' && msg['state'] === 'stop'))
-
-    session.close()
 })
 
-test('Session speaks stable LLM stream sentences before message completion', async () => {
+test('Session speaks stable LLM stream sentences before message completion', async (t) => {
     const ws = new MockWebSocket()
     const events: string[] = []
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         decodeOpusFrames: () => Buffer.alloc(320),
         transcribeWav: async () => '説明して',
         hermes: {
@@ -616,16 +640,13 @@ test('Session speaks stable LLM stream sentences before message completion', asy
         jsonMessages(ws).filter((msg) => msg['type'] === 'tts' && msg['state'] === 'sentence_start').map((msg) => msg['text']),
         ['一つ目です。', '二つ目です！'],
     )
-
-    session.close()
 })
 
-test('Session barge-in interrupts TTS, sends one stop, and accepts the next turn', async () => {
+test('Session barge-in interrupts TTS, sends one stop, and accepts the next turn', async (t) => {
     const ws = new MockWebSocket()
     let interruptCount = 0
     let transcribeCount = 0
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         localVadConfig: { ...testVadConfig, enabled: false },
         bargeInConfig: {
             enabled: true,
@@ -665,16 +686,13 @@ test('Session barge-in interrupts TTS, sends one stop, and accepts the next turn
     session.handleMessage(JSON.stringify({ type: 'listen', state: 'stop' }))
     await waitFor(() => transcribeCount === 2)
     assert.ok(jsonMessages(ws).some((msg) => msg['type'] === 'stt' && msg['text'] === 'turn 2'))
-
-    session.close()
 })
 
-test('Session does not barge in when disabled or inside the TTS ignore window', async () => {
+test('Session does not barge in when disabled or inside the TTS ignore window', async (t) => {
     async function runCase(bargeInEnabled: boolean, ignoreTtsStartMs: number): Promise<{ ws: MockWebSocket; interrupts: number }> {
         const ws = new MockWebSocket()
         let interrupts = 0
-        const session = new Session(ws as never, {
-            registerDeviceSession: () => () => undefined,
+        const session = createSession(t, ws, {
             localVadConfig: { ...testVadConfig, enabled: false },
             bargeInConfig: {
                 enabled: bargeInEnabled,
@@ -702,7 +720,6 @@ test('Session does not barge in when disabled or inside the TTS ignore window', 
         await waitFor(() => ws.sent.filter(Buffer.isBuffer).length >= 1)
         for (let i = 0; i < 3; i++) session.handleMessage(Buffer.from([9]))
         await waitFor(() => jsonMessages(ws).some((msg) => msg['type'] === 'tts' && msg['state'] === 'stop'))
-        session.close()
         return { ws, interrupts }
     }
 
@@ -715,10 +732,9 @@ test('Session does not barge in when disabled or inside the TTS ignore window', 
     assert.deepEqual(ignored.ws.sent.filter(Buffer.isBuffer), [Buffer.from([1]), Buffer.from([2]), Buffer.from([3])])
 })
 
-test('Session auto LED follows listen and speaking states', async () => {
+test('Session auto LED follows listen and speaking states', async (t) => {
     const ws = new MockWebSocket()
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         decodeOpusFrames: () => Buffer.alloc(320),
         transcribeWav: async () => 'こんにちは',
         hermes: {
@@ -739,14 +755,11 @@ test('Session auto LED follows listen and speaking states', async () => {
         const args = mcpParams(msg)['arguments'] as Record<string, unknown>
         return args['blue'] === 40
     }))
-
-    session.close()
 })
 
-test('Session manual LED tool hold suppresses automatic LED updates', async () => {
+test('Session manual LED tool hold suppresses automatic LED updates', async (t) => {
     const ws = new MockWebSocket()
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         autoLedConfig: { enabled: true, manualHoldMs: 8000 },
         hermes: {
             submitPrompt: async () => 'unused',
@@ -763,14 +776,11 @@ test('Session manual LED tool hold suppresses automatic LED updates', async () =
 
     session.handleMessage(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }))
     assert.equal(ledMcpMessages(ws).length, 1)
-
-    session.close()
 })
 
-test('Session does not send automatic LED payloads when disabled', () => {
+test('Session does not send automatic LED payloads when disabled', (t) => {
     const ws = new MockWebSocket()
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         autoLedEnabled: false,
         hermes: {
             submitPrompt: async () => 'unused',
@@ -781,15 +791,12 @@ test('Session does not send automatic LED payloads when disabled', () => {
 
     session.handleMessage(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }))
     assert.equal(ledMcpMessages(ws).length, 0)
-
-    session.close()
 })
 
-test('Session local VAD processes a turn without listen stop', async () => {
+test('Session local VAD processes a turn without listen stop', async (t) => {
     const ws = new MockWebSocket()
     let transcribedBytes = 0
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         localVadConfig: testVadConfig,
         decodeOpusFrame: (frame) => frame[0] === 1 ? pcm60ms(1600) : pcm60ms(0),
         transcribeWav: async (wav) => {
@@ -813,15 +820,13 @@ test('Session local VAD processes a turn without listen stop', async () => {
     await waitFor(() => jsonMessages(ws).some((msg) => msg['type'] === 'stt' && msg['text'] === '発話'))
     assert.ok(transcribedBytes > 0)
     assert.ok(jsonMessages(ws).some((msg) => msg['type'] === 'tts' && msg['state'] === 'stop'))
-    session.close()
 })
 
-test('Session local VAD recovers after a transient streaming decode failure', async () => {
+test('Session local VAD recovers after a transient streaming decode failure', async (t) => {
     const ws = new MockWebSocket()
     let decodeCalls = 0
     let transcribeCount = 0
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         localVadConfig: testVadConfig,
         decodeOpusFrame: (frame) => {
             decodeCalls += 1
@@ -849,14 +854,12 @@ test('Session local VAD recovers after a transient streaming decode failure', as
 
     await waitFor(() => jsonMessages(ws).some((msg) => msg['type'] === 'stt' && msg['text'] === '復帰'))
     assert.equal(transcribeCount, 1)
-    session.close()
 })
 
-test('Session local VAD ends speech from silent PCM even while frames continue arriving', async () => {
+test('Session local VAD ends speech from silent PCM even while frames continue arriving', async (t) => {
     const ws = new MockWebSocket()
     let transcribeCount = 0
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         localVadConfig: testVadConfig,
         decodeOpusFrame: (frame) => frame[0] === 1 ? pcm60ms(1600) : pcm60ms(0),
         transcribeWav: async () => {
@@ -878,14 +881,12 @@ test('Session local VAD ends speech from silent PCM even while frames continue a
     for (let i = 0; i < 8; i++) session.handleMessage(Buffer.from([0]))
 
     await waitFor(() => transcribeCount === 1)
-    session.close()
 })
 
-test('Session local VAD keeps only pre-roll silence before speech', async () => {
+test('Session local VAD keeps only pre-roll silence before speech', async (t) => {
     const ws = new MockWebSocket()
     let transcribedBytes = 0
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         localVadConfig: testVadConfig,
         decodeOpusFrame: (frame) => frame[0] === 1 ? pcm60ms(1600) : pcm60ms(0),
         transcribeWav: async (wav) => {
@@ -911,15 +912,13 @@ test('Session local VAD keeps only pre-roll silence before speech', async () => 
     const oneFrameBytes = 960 * 2
     assert.ok(transcribedBytes <= oneFrameBytes * 8)
     assert.ok(transcribedBytes >= oneFrameBytes * 5)
-    session.close()
 })
 
-test('Session abort clears local VAD buffers before the next turn', async () => {
+test('Session abort clears local VAD buffers before the next turn', async (t) => {
     const ws = new MockWebSocket()
     const transcribedBytes: number[] = []
     let interrupted = false
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         localVadConfig: testVadConfig,
         decodeOpusFrame: (frame) => frame[0] === 1 ? pcm60ms(1600) : pcm60ms(0),
         transcribeWav: async (wav) => {
@@ -947,14 +946,12 @@ test('Session abort clears local VAD buffers before the next turn', async () => 
 
     await waitFor(() => transcribedBytes.length === 1)
     assert.ok(transcribedBytes[0] <= 960 * 2 * 6)
-    session.close()
 })
 
-test('Session falls back to arrival-gap silence timer when local VAD is disabled', async () => {
+test('Session falls back to arrival-gap silence timer when local VAD is disabled', async (t) => {
     const ws = new MockWebSocket()
     let transcribeCount = 0
-    const session = new Session(ws as never, {
-        registerDeviceSession: () => () => undefined,
+    const session = createSession(t, ws, {
         localVadConfig: { ...testVadConfig, enabled: false },
         decodeOpusFrames: (frames) => {
             assert.equal(frames.length, 10)
@@ -979,5 +976,103 @@ test('Session falls back to arrival-gap silence timer when local VAD is disabled
 
     await delay(1350)
     await waitFor(() => transcribeCount === 1)
+})
+
+test('Session preserves live input and drains announcements before returning to zero-cooldown listening', async t => {
+    const ws = new MockWebSocket()
+    const spoken: string[] = []
+    let decoded = 0
+    let release!: () => void
+    const hold = new Promise<void>(resolve => { release = resolve })
+    const session = createSession(t, ws, {
+        localVadConfig: { ...testVadConfig, enabled: false },
+        postTtsCooldownMs: 0,
+        decodeOpusFrames: frames => { decoded = frames.length; return Buffer.alloc(320) },
+        transcribeWav: async () => '普通问题',
+        hermes: {
+            submitPrompt: async () => { await hold; return '正常回答。' },
+            interrupt: async () => undefined, dispose: async () => undefined,
+        },
+        synthesizeText: async text => { spoken.push(text); return Buffer.from('wav') },
+        encodeWavToOpusFrames: () => [Buffer.from([9])],
+    })
+    session.handleMessage(JSON.stringify({ type: 'hello', version: 1 }))
+    session.handleMessage(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }))
+    for (let i = 0; i < 5; i++) session.handleMessage(Buffer.from([i]))
+    await session.enqueueSay('第一条。')
+    assert.equal(session.getBridgeStatus().state, 'listening')
+    for (let i = 0; i < 5; i++) session.handleMessage(Buffer.from([i]))
+    session.handleMessage(JSON.stringify({ type: 'listen', state: 'stop' }))
+    await waitFor(() => jsonMessages(ws).some(m => m.type === 'stt'))
+    await session.enqueueSay('第二条。')
+    assert.equal(session.getBridgeStatus().sayQueued, 2)
+    release()
+    await waitFor(() => spoken.length === 3 && session.getBridgeStatus().readyForPrompt)
+    assert.equal(decoded, 10)
+    assert.deepEqual(spoken, ['正常回答。', '第一条。', '第二条。'])
+    assert.equal(session.getBridgeStatus().sayQueued, 0)
+})
+
+test('Quant replies bypass the model, preserve VAD pre-roll and discard expired notices', async t => {
+    const ws = new MockWebSocket()
+    const spoken: [string, boolean | undefined][] = []
+    let calls = 0
+    let send!: (text: string, valid: () => boolean) => Promise<boolean>
+    const session = createSession(t, ws, {
+        localVadConfig: { ...testVadConfig, startSpeechMs: 120 },
+        postTtsCooldownMs: 0,
+        quant: {
+            connect: fn => { send = fn; return () => {} },
+            answer: async text => text.includes('实盘') ? '实盘持仓盈亏负十元。' : undefined,
+        },
+        decodeOpusFrame: () => pcm60ms(9000),
+        transcribeWav: async () => '实盘持仓盈亏',
+        hermes: {
+            submitPrompt: async () => { calls++; return '错误路径。' },
+            interrupt: async () => undefined, dispose: async () => undefined,
+        },
+        synthesizeText: async (text, offline) => { spoken.push([text, offline]); return Buffer.from('wav') },
+        encodeWavToOpusFrames: () => [Buffer.from([9])],
+    })
+    session.handleMessage(JSON.stringify({ type: 'hello', version: 1 }))
+    session.handleMessage(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }))
+    session.handleMessage(Buffer.from([1]))
+    let valid = true
+    const expired = send('过期提醒。', () => valid)
+    assert.equal(session.getBridgeStatus().state, 'listening')
+    valid = false
+    for (let i = 0; i < 4; i++) session.handleMessage(Buffer.from([2]))
+    const next = send('量化提醒。', () => true)
+    session.handleMessage(JSON.stringify({ type: 'listen', state: 'stop' }))
+    await waitFor(() => spoken.length === 2 && session.getBridgeStatus().readyForPrompt)
+    assert.equal(await expired, false)
+    assert.equal(await next, true)
+    assert.equal(calls, 0)
+    assert.deepEqual(spoken, [['实盘持仓盈亏负十元。', true], ['量化提醒。', true]])
+})
+
+test('Quant delivery never reports success for failed synthesis, empty frames or a disconnected queue', async t => {
+    const ws = new MockWebSocket()
+    let send!: (text: string, valid: () => boolean) => Promise<boolean>
+    let fail = true
+    const session = createSession(t, ws, {
+        quant: {
+            connect: fn => { send = fn; return () => {} },
+            answer: async () => undefined,
+        },
+        synthesizeText: async () => {
+            if (fail) throw new Error('test synthesis failure')
+            return Buffer.from('wav')
+        },
+        encodeWavToOpusFrames: () => [],
+    })
+    session.handleMessage(JSON.stringify({ type: 'hello', version: 1 }))
+    assert.equal(await send('合成失败。', () => true), false)
+    fail = false
+    assert.equal(await send('零帧。', () => true), false)
+    session.handleMessage(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }))
+    session.handleMessage(Buffer.from([8]))
+    const pending = send('待播。', () => true)
     session.close()
+    assert.equal(await pending, false)
 })

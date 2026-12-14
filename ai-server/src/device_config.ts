@@ -43,6 +43,10 @@ function loadConfig(): DeviceConfig {
     return cachedConfig
 }
 
+export function isRegisteredDevice(deviceId?: string): boolean {
+    return !!deviceId && Object.hasOwn(loadConfig().devices, deviceId)
+}
+
 export function getDeviceBinding(deviceId: string | undefined): DeviceBinding {
     const config = loadConfig()
     

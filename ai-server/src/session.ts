@@ -404,8 +404,9 @@ export function isLikelyHallucinationTranscript(text: string): boolean {
     return patterns.some(pattern => normalized.includes(pattern.replace(/[\s，。]/g, '')))
 }
 
-function isMissingSttProviderError(message: string): boolean {
-    return /No STT provider available/i.test(message)
+function isMissingSttProviderError(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error)
+    return /No\s+STT\s+provider\s+available/i.test(message)
 }
 
 function isStandbyPhrase(text: string): boolean {
@@ -474,7 +475,15 @@ type PrefetchedSegment = {
     promise: Promise<SynthesizedSegment>
 }
 
+type Announcement = {
+    text: string
+    emotion?: StackChanEmotion
+    valid?: () => boolean
+    done?: (sent: boolean) => void
+}
+
 type SessionDeps = {
+    quant?: Pick<import('./quant_monitor.js').QuantMonitor, 'answer' | 'connect'>
     hermes?: HermesSessionClient
     deviceBinding?: DeviceBinding
     deviceId?: string
@@ -547,7 +556,10 @@ export class Session {
     private emptyListenCount = 0
     private followupQueue: string[] = []
     private followupRunning = false
-    private sayQueue: Array<{ text: string; emotion?: StackChanEmotion }> = []
+    private sayQueue: Announcement[] = []
+    private readonly quant?: SessionDeps['quant']
+    private disconnectQuant?: () => void
+    private turn = 0
     private sayRunning = false
     // Set when the user dismissed the session with a standby phrase; while held,
     // broadcast-only say/followup playback does NOT auto-resume listening.
@@ -569,6 +581,7 @@ export class Session {
     private lastIgnoredInterruptAt = 0
 
     constructor(private readonly ws: WebSocket, deps: SessionDeps = {}) {
+        this.quant = deps.quant
         // Per-device backend selection: read binding from WS handshake (Device-Id header)
         // Falls back to devices.json default, then to env var for backwards compat
         const binding = deps.deviceBinding ?? { backend: (process.env.STACKCHAN_BACKEND ?? 'hermes') as 'openclaw' | 'hermes', agent_id: process.env.STACKCHAN_AGENT_ID ?? 'your-agent' }
@@ -640,7 +653,9 @@ export class Session {
     close(): void {
         this.closed = true
         this.followupQueue = []
-        this.sayQueue = []
+        this.disconnectQuant?.()
+        this.turn++
+        for (const item of this.sayQueue.splice(0)) item.done?.(false)
         this.clearTimers()
         this.unregisterDeviceSession()
         this.streamingDecoder.dispose()
@@ -692,6 +707,7 @@ export class Session {
         if (this.shouldUseLocalVad()) {
             this.handleVadPayload(payload)
         } else {
+            this.emptyListenCount = 0
             this.resetSilenceTimer()
         }
     }
@@ -744,9 +760,11 @@ export class Session {
             this.preRollPcmChunks = this.pcmChunks.splice(0)
             this.localVad.reset()
             this.currentSpeechMs = 0
+            this.dispatchQueued()
             return
         }
 
+        if (!result.utteranceEnded && this.currentSpeechMs === 0) this.dispatchQueued()
         if (result.utteranceEnded) {
             console.log(`[session ${this.sessionId}] vad silence ended speechMs=${result.speechMs} silenceMs=${result.silenceMs}`)
             this.triggerProcess('local-vad')
@@ -879,7 +897,10 @@ export class Session {
         this.processingSource = reason
         this.state = 'processing'
         this.setAutoLedState('thinking')
+        const turn = ++this.turn
+        let missingSttProvider = false
         this.process().catch(async (err) => {
+            missingSttProvider = isMissingSttProviderError(err)
             console.error(`[session ${this.sessionId}] process error:`, err)
             this.setAutoLedState('error')
             this.sendProcessingErrorAlert(err)
@@ -890,22 +911,41 @@ export class Session {
                 this.sendProcessingErrorAlert(err)
             }
         }).finally(() => {
-            if (this.state === 'processing') {
-                if (this.shouldAutoResumeListening()) {
-                    this.state = 'idle'
-                    this.setAutoLedState('idle')
-                    if (Date.now() < this.cooldownUntil) {
-                        this.delayListeningUntilCooldownEnds('post-tts')
-                    } else {
-                        this.startListening('post-tts')
-                    }
-                } else {
-                    this.state = 'idle'
-                    this.setAutoLedState('idle')
-                }
-            }
-            this.drainFollowupQueue()
+            if (this.turn === turn) this.finishTurn('post-tts', !missingSttProvider)
         })
+    }
+
+    // Drain before rearming listen. Never discard a live capture, even during VAD pre-roll.
+    private dispatchQueued(): boolean {
+        if (this.closed || this.state === 'processing' || this.followupRunning || this.sayRunning ||
+            (!this.sayQueue.length && !this.followupQueue.length)) return false
+        if (this.state === 'listening') {
+            const capturing = this.shouldUseLocalVad()
+                ? this.currentSpeechMs > 0 || this.pcmChunks.length > 0 ||
+                  this.preRollPcmChunks.some(chunk => rmsNormalized(chunk) >= this.localVadConfig.rmsThreshold)
+                : this.opusFrames.length > 0
+            if (capturing) return false
+        }
+        while (this.sayQueue[0]?.valid && !this.sayQueue[0].valid()) this.sayQueue.shift()?.done?.(false)
+        if (!this.sayQueue.length && !this.followupQueue.length) return false
+        this.clearTimers()
+        this.resetCapture()
+        this.state = 'idle'
+        if (this.sayQueue.length) this.drainSayQueue()
+        else this.drainFollowupQueue()
+        return true
+    }
+
+    private finishTurn(source: string, resume = true): void {
+        if (this.closed) return
+        const finished = this.state === 'processing'
+        if (finished) {
+            this.state = 'idle'
+            this.setAutoLedState('idle')
+        }
+        if (this.dispatchQueued() || !finished || !resume || this.standbyHold || !this.shouldAutoResumeListening()) return
+        if (Date.now() < this.cooldownUntil) this.delayListeningUntilCooldownEnds(source)
+        else this.startListening(source)
     }
 
     private shouldAutoResumeListening(): boolean {
@@ -923,13 +963,18 @@ export class Session {
             console.log(`[session ${this.sessionId}] local vad disabled, using arrival-gap timeout`)
         }
         this.armMaxDurationTimer()
+        if (['short-speech', 'too-few-frames', 'empty-timeout'].includes(source)) this.dispatchQueued()
         console.log(`[session ${this.sessionId}] listening started (${source})`)
     }
 
     private armMaxDurationTimer(): void {
         if (this.maxDurationTimer) clearTimeout(this.maxDurationTimer)
         this.maxDurationTimer = setTimeout(() => {
-            if (this.shouldUseLocalVad() && this.pcmChunks.length === 0 && this.currentSpeechMs === 0) {
+            // In arrival-gap mode no silence timer runs until the first frame arrives.
+            const empty = this.shouldUseLocalVad()
+                ? this.pcmChunks.length === 0 && this.currentSpeechMs === 0
+                : this.opusFrames.length === 0
+            if (empty) {
                 this.emptyListenCount += 1
                 // 無音空転が上限を超えたら、聞き続けるのをやめて待機 (idle) に戻す。
                 // 次の wake word / listen 開始で再度 activate される。
@@ -940,10 +985,10 @@ export class Session {
                     this.setAutoLedState('idle')
                     this.resetCapture()
                     this.clearTimers()
+                    this.dispatchQueued()
                     return
                 }
-                console.log(`[session ${this.sessionId}] max duration reached without VAD speech, restarting listen (empty x${this.emptyListenCount}/${EMPTY_LISTEN_LIMIT})`)
-                this.resetCapture()
+                console.log(`[session ${this.sessionId}] max duration reached without speech, restarting listen (empty x${this.emptyListenCount}/${EMPTY_LISTEN_LIMIT})`)
                 this.startListening('empty-timeout')
                 return
             }
@@ -979,6 +1024,9 @@ export class Session {
                 },
             })
             console.log(`[session ${this.sessionId}] hello, protocol version=${this.version}`)
+            if (this.quant && !this.disconnectQuant) {
+                this.disconnectQuant = this.quant.connect((text, valid) => this.enqueueQuant(text, valid))
+            }
             if (BOOT_VOLUME > 0) {
                 void this.callRobotToolInternal('self.audio_speaker.set_volume', {
                     volume: BOOT_VOLUME,
@@ -1028,7 +1076,9 @@ export class Session {
             this.resetCapture()
             this.resetBargeInDetector()
             this.followupQueue = []
+            this.turn++
             this.setAutoLedState('idle')
+            this.dispatchQueued()
             void this.hermes.interrupt().catch((error) => {
                 console.error(`[session ${this.sessionId}] Hermes interrupt error:`, error)
             })
@@ -1079,7 +1129,7 @@ export class Session {
             () => this.transcribeWavFn(wavForStt),
             { pcmBytes: pcm.length },
         )
-        console.log(`[session ${this.sessionId}] STT: "${text}"`)
+        console.log(`[session ${this.sessionId}] STT chars=${text.length}`)
 
         if (!text.trim()) {
             this.resumeListeningAfterIgnoredInput('empty-transcript')
@@ -1107,7 +1157,6 @@ export class Session {
         if (isStandbyPhrase(text)) {
             console.log(`[session ${this.sessionId}] standby phrase detected: "${text}"`)
             this.standbyHold = true
-            this.state = 'idle'
             this.setAutoLedState('idle')
             this.clearTimers()
             this.resetCapture()
@@ -1116,6 +1165,20 @@ export class Session {
                 console.error(`[session ${this.sessionId}] standby ack speech failed:`, error)
             })
             return
+        }
+
+        if (this.quant) {
+            const turn = this.turn
+            const reply = await this.quant.answer(text)
+            if (this.closed || turn !== this.turn || this.state !== 'processing') return
+            if (reply) {
+                this.sendJson({ type: 'llm', emotion: 'neutral' })
+                const segments = splitStackChanSpeechText(reply, this.speechSegmentationConfig)
+                if (!await this.speakSegments(segments, 'tts.quant.answer') && this.state === 'processing') {
+                    this.sendJson({ type: 'alert', status: 'error', message: '本地语音暂不可用' })
+                }
+                return
+            }
         }
 
         await this.trySpeakFastAck()
@@ -1135,13 +1198,7 @@ export class Session {
         const cleanPrompt = prompt.trim()
         if (!cleanPrompt || this.closed) return
         this.followupQueue.push(cleanPrompt)
-        if (this.state === 'listening') {
-            this.clearTimers()
-            this.resetCapture()
-            this.state = 'idle'
-            this.setAutoLedState('idle')
-        }
-        this.drainFollowupQueue()
+        this.dispatchQueued()
     }
 
     getBridgeStatus(): StackChanBridgeStatus {
@@ -1174,6 +1231,7 @@ export class Session {
             cooldownRemainingMs,
             followupRunning: this.followupRunning,
             followupQueued: this.followupQueue.length,
+            sayQueued: this.sayQueue.length,
             pendingMcp: this.pendingMcp.size,
             lastListenMode: this.lastListenMode,
         }
@@ -1184,6 +1242,7 @@ export class Session {
         const prompt = this.followupQueue.shift()
         if (!prompt) return
 
+        const turn = ++this.turn
         this.followupRunning = true
         this.state = 'processing'
         this.setAutoLedState('thinking')
@@ -1199,19 +1258,8 @@ export class Session {
             }
         }).finally(() => {
             this.followupRunning = false
-            if (this.state === 'processing') {
-                this.state = 'idle'
-                this.setAutoLedState('idle')
-                if (this.shouldAutoResumeListening()) {
-                    if (Date.now() < this.cooldownUntil) {
-                        this.delayListeningUntilCooldownEnds('post-followup')
-                    } else {
-                        this.startListening('post-followup')
-                    }
-                }
-            }
-            this.drainSayQueue()
-            this.drainFollowupQueue()
+            if (turn === this.turn) this.finishTurn('post-followup')
+            else this.dispatchQueued()
         })
     }
 
@@ -1231,52 +1279,44 @@ export class Session {
         const clean = text.trim()
         if (!clean || this.closed) return
         this.sayQueue.push({ text: clean, emotion })
-        if (this.state === 'listening') {
-            this.clearTimers()
-            this.resetCapture()
-            this.state = 'idle'
-            this.setAutoLedState('idle')
-        }
-        this.drainSayQueue()
+        this.dispatchQueued()
+    }
+
+    private enqueueQuant(text: string, valid: () => boolean): Promise<boolean> {
+        if (this.closed || !valid()) return Promise.resolve(false)
+        return new Promise(done => {
+            this.sayQueue.push({ text, valid, done })
+            this.dispatchQueued()
+        })
     }
 
     private drainSayQueue(): void {
-        if (this.closed || this.sayRunning || this.followupRunning || this.state !== 'idle') return
         const item = this.sayQueue.shift()
         if (!item) return
-
+        const turn = ++this.turn
         this.sayRunning = true
         this.state = 'processing'
         this.setAutoLedState('thinking')
-        this.processSay(item).catch((err) => {
+        this.processSay(item).then(sent => item.done?.(sent)).catch((err) => {
+            item.done?.(false)
             console.error(`[session ${this.sessionId}] say error:`, err)
             this.setAutoLedState('error')
         }).finally(() => {
             this.sayRunning = false
-            if (this.state === 'processing') {
-                this.state = 'idle'
-                this.setAutoLedState('idle')
-                if (this.shouldAutoResumeListening() && !this.standbyHold) {
-                    if (Date.now() < this.cooldownUntil) {
-                        this.delayListeningUntilCooldownEnds('post-say')
-                    } else {
-                        this.startListening('post-say')
-                    }
-                }
-            }
-            this.drainFollowupQueue()
-            this.drainSayQueue()
+            if (turn === this.turn) this.finishTurn('post-say')
+            else this.dispatchQueued()
         })
     }
 
-    private async processSay(item: { text: string; emotion?: StackChanEmotion }): Promise<void> {
+    private async processSay(item: Announcement): Promise<boolean> {
         const sayStartMs = nowMs()
         console.log(`[session ${this.sessionId}] say text queued length=${item.text.length} emotion=${item.emotion ?? 'neutral'}`)
         // Emotion is delivered via the standard llm message so the firmware updates the face.
         this.sendJson({ type: 'llm', emotion: item.emotion ?? 'neutral' })
         const segments = splitStackChanSpeechText(item.text, this.speechSegmentationConfig)
-        await this.speakSegments(segments, 'tts.say')
-        console.log(`[timing] done session:${this.sessionId}:say elapsed=${elapsedMs(sayStartMs)}`)
+        const sent = await this.speakSegments(segments, item.valid ? 'tts.quant.say' : 'tts.say')
+        console.log(`[timing] done session:${this.sessionId}:say elapsed=${elapsedMs(sayStartMs)} sent=${sent}`)
+        return sent
     }
 
     private async speakHermesReply(prompt: string, llmLabel: string, ttsLabel: string): Promise<string> {
@@ -1390,7 +1430,7 @@ export class Session {
     private async synthesizeSegment(speechText: string, label: string, leadSilenceMs = 0): Promise<SynthesizedSegment> {
         const wav = await withTiming(
             `session:${this.sessionId}:${label}.synthesize`,
-            () => this.synthesizeTextFn(speechText),
+            () => this.synthesizeTextFn(speechText, label.startsWith('tts.quant.')),
             { textLength: speechText.length },
         )
         if (leadSilenceMs > 0) {
@@ -1450,14 +1490,16 @@ export class Session {
         }
     }
 
-    private async speakSegments(segments: string[], label: string): Promise<void> {
-        if (segments.length === 0) return
+    private async speakSegments(segments: string[], label: string): Promise<boolean> {
+        if (segments.length === 0) return false
         const playback = this.startTtsPlayback(label)
         try {
             await this.speakSegmentsInPlayback(playback, segments, label, 0)
         } finally {
             await this.finishTtsPlayback(playback)
         }
+        return !this.closed && !playback.interrupted && playback.streamedFrames > 0 &&
+            playback.segmentCount === segments.length && this.ttsGeneration === playback.generation
     }
 
     private startTtsPlayback(label: string): TtsPlayback {
@@ -1484,7 +1526,7 @@ export class Session {
     }
 
     private isTtsPlaybackActive(playback: TtsPlayback): boolean {
-        return this.state === 'processing' && this.ttsGeneration === playback.generation
+        return !this.closed && this.state === 'processing' && this.ttsGeneration === playback.generation
     }
 
     /**
@@ -1581,6 +1623,11 @@ export class Session {
             console.error(`[session ${this.sessionId}] TTS synthesis failed for segment ${index}, skipping:`, synthErr)
             return
         }
+        if (audio.opusFrames.length === 0) return
+        if (!this.isTtsPlaybackActive(playback)) {
+            playback.interrupted = true
+            return
+        }
         onFramesReady?.()
         const localPlayback = this.startLocalSegmentPlayback(playback, audio.wav)
         const leadSilenceFrames = Math.ceil(leadSilenceMs / OUTPUT_FRAME_DURATION_MS)
@@ -1590,7 +1637,10 @@ export class Session {
                 playback.interrupted = true
                 break
             }
-            this.sendBinary(wrapOpusPayload(frame, this.version))
+            if (!this.sendBinary(wrapOpusPayload(frame, this.version))) {
+                playback.interrupted = true
+                break
+            }
             playback.streamedFrames += 1
             this.logTtsFrameMilestones(playback, frameIndex >= leadSilenceFrames)
             await new Promise(resolve => setTimeout(resolve, OUTPUT_FRAME_DURATION_MS))
@@ -1628,7 +1678,10 @@ export class Session {
                 playback.interrupted = true
                 break
             }
-            this.sendBinary(wrapOpusPayload(frame, this.version))
+            if (!this.sendBinary(wrapOpusPayload(frame, this.version))) {
+                playback.interrupted = true
+                break
+            }
             playback.streamedFrames += 1
             this.logTtsFrameMilestones(playback, frameIndex >= leadSilenceFrames)
             await new Promise(resolve => setTimeout(resolve, OUTPUT_FRAME_DURATION_MS))
@@ -1827,11 +1880,13 @@ export class Session {
         }
     }
 
-    private sendBinary(data: Buffer): void {
+    private sendBinary(data: Buffer): boolean {
+        if (this.closed || (this.ws.readyState !== undefined && this.ws.readyState !== 1)) return false
         try {
             this.ws.send(data)
+            return true
         } catch {
-            // 切断済みの場合は無視
+            return false
         }
     }
 }

@@ -34,15 +34,15 @@
  * 依赖要点（踩过的坑，勿删）：
  *  1. cwd 必须是 ai-server：`src/index.ts` 用 `import 'dotenv/config'` 按 cwd 找 .env，
  *     cwd 错了会导致 .env 全部加载失败（端口回退默认、后端地址丢失）。
- *  2. TTS 必须用 `.venv/bin/python`：edge_tts **只装在这个 venv 里**，
+ *  2. TTS 使用 `.venv/bin/python`，复建时运行
+ *     `PYTHONPATH= .venv/bin/python -m pip install -r tools/requirements-tts.txt`。
  *     系统 /usr/local/bin/python3(3.14.7) 和 managed python 都没有。
  *     （venv 的 python 是软链到 /usr/local/opt/python@3.14，所以 ps 里看到的是
  *      Cellar 路径，属正常，不要因此以为它在用系统 python。）
  *  3. TTS 调 ffmpeg 转码，ffmpeg 在 ~/bin（软链到 CatPaw.app 内），
- *     非标准路径，**必须**进 PATH，否则合成时 500。
- *  3b. TTS_VOICE 必须设 zh-CN-XiaoxiaoNeural。脚本默认值是 en-GB-LibbyNeural，
- *      英文嗓音读中文会让 edge-tts 抛 NoAudioReceived（接口 500，但进程不崩，
- *      只是每次播报都失败——很隐蔽，必须实测一次中文合成才能发现）。
+ *     非标准路径，必须进 PATH。Edge 超时、拒绝请求或转码失败时，
+ *     macOS 走 /usr/bin/say 生成 WAV，60 秒后下次请求重试 Edge。
+ *  3b. 实测中文合成要确认 X-TTS-Provider（edge / macos）和 WAV 数据。
  *  4. STT 用另一个 venv `.venv-stt`（Python 3.12，faster_whisper 只装在那儿），
  *     与 TTS 的 `.venv`（Python 3.14）**不是同一个**。
  *  4b. STT_MODEL 必须指向项目内 `models/faster-whisper-small` 的**完整路径**。
@@ -61,9 +61,8 @@ const os = require('os');
 const path = require('path');
 
 const ROOT = __dirname;
-// Managed Node (WorkBuddy). Replace with `process.execPath` if you run pm2
-// under a system Node that can execute the tsx shebang script directly.
-const NODE_BIN = path.join(os.homedir(), '.workbuddy/binaries/node/versions/22.22.2-2/bin/node');
+// Use the Node running the PM2 CLI. A versioned WorkBuddy path may vanish after an update.
+const NODE_BIN = process.execPath;
 const VENV_PY = path.join(ROOT, '.venv/bin/python');
 const VENV_STT_PY = path.join(ROOT, '.venv-stt/bin/python');
 
@@ -125,12 +124,9 @@ module.exports = {
         // print() 到 stderr 要实时进 pm2 日志
         PYTHONUNBUFFERED: '1',
         TTS_PORT: '18002',
-        // 嗓音必须显式指定：脚本默认值是 en-GB-LibbyNeural（英文嗓音），
-        // 用它读中文 edge-tts 会抛 NoAudioReceived → 接口 500。
-        // 项目文档规定的启动方式即带此变量，见 HANDOFF-FIRMWARE-REBUILD.md /
-        // QUANT-BROADCAST-IMPLEMENTATION.md。
+        // 中文及中英混合文本使用晓晓。
         TTS_VOICE: 'zh-CN-XiaoxiaoNeural',
-        // 纯 ASCII（英文）文本走这个嗓音
+        // 无中日韩字符的文本使用英文嗓音。
         TTS_FALLBACK_VOICE: 'en-GB-LibbyNeural',
         PATH: BASE_PATH,
       },

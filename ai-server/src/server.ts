@@ -2,7 +2,8 @@ import http from 'http'
 import { WebSocket, WebSocketServer } from 'ws'
 import { Session } from './session.js'
 import { serveMediaRequest, setObservedMediaBaseUrl } from './media.js'
-import { getDeviceBinding, type DeviceBinding } from './device_config.js'
+import type { QuantMonitor } from './quant_monitor.js'
+import { getDeviceBinding, isRegisteredDevice, type DeviceBinding } from './device_config.js'
 import { serveOtaRequest } from './ota_config.js'
 
 const DEVICE_KEEPALIVE_INTERVAL_MS = Math.max(1000, Number(process.env.STACKCHAN_WS_KEEPALIVE_MS ?? '3000') || 3000)
@@ -12,7 +13,7 @@ const DEVICE_KEEPALIVE_INTERVAL_MS = Math.max(1000, Number(process.env.STACKCHAN
 // so the device keeps its audio channel open and skips the ~1s reconnect on next wake. 0 disables.
 const DEVICE_APP_PING_INTERVAL_MS = Number(process.env.STACKCHAN_WS_APP_PING_MS ?? '60000') || 0
 
-export function startServer(port: number): void {
+export function startServer(port: number, quant?: QuantMonitor): void {
     const server = http.createServer((req, res) => {
         if (serveOtaRequest(req, res)) return
         if (serveMediaRequest(req, res)) return
@@ -40,7 +41,10 @@ export function startServer(port: number): void {
         const binding: DeviceBinding = getDeviceBinding(deviceId)
         console.log(`[server] connected: ${ip} device=${deviceId ?? 'unknown'} backend=${binding.backend} agent=${binding.agent_id}`)
 
-        const session = new Session(ws, { deviceBinding: binding, deviceId })
+        const session = new Session(ws, {
+            deviceBinding: binding, deviceId,
+            quant: isRegisteredDevice(deviceId) ? quant : undefined,
+        })
         const keepaliveTimer = setInterval(() => {
             if (ws.readyState !== WebSocket.OPEN) return
             try {

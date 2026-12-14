@@ -131,16 +131,20 @@ async function transcribeWithHermes(wav) {
         return result.transcript ?? '';
     });
 }
-async function synthesizeWithLocalHttpTts(text, url) {
+async function synthesizeWithLocalHttpTts(text, url, offline) {
     const response = await fetch(url, {
         method: 'POST',
-        headers: { 'content-type': 'text/plain; charset=utf-8' },
+        headers: { 'content-type': 'text/plain; charset=utf-8', ...(offline && { 'X-TTS-Offline': '1' }) },
+        redirect: 'error',
         body: text,
         signal: AbortSignal.timeout(readTimeoutMs('STACKCHAN_LOCAL_TTS_TIMEOUT_MS', 15_000)),
     });
     if (!response.ok) {
         const detail = await response.text();
         throw new Error(`Local TTS endpoint failed: HTTP ${response.status}: ${detail}`);
+    }
+    if (offline && response.headers.get('X-TTS-Provider') !== 'macos') {
+        throw new Error('Offline synthesis required');
     }
     const wav = Buffer.from(await response.arrayBuffer());
     if (wav.length < 44 || wav.toString('ascii', 0, 4) !== 'RIFF' || wav.toString('ascii', 8, 12) !== 'WAVE') {
@@ -152,11 +156,11 @@ async function synthesizeWithLocalHttpTts(text, url) {
 // for perfectly valid text. Retry a couple of times before giving up.
 const LOCAL_TTS_RETRIES = Number(process.env.STACKCHAN_LOCAL_TTS_RETRIES ?? 2);
 const LOCAL_TTS_RETRY_DELAY_MS = 600;
-async function synthesizeWithLocalHttpTtsWithRetry(text, url) {
+async function synthesizeWithLocalHttpTtsWithRetry(text, url, offline) {
     let lastError;
     for (let attempt = 0; attempt <= LOCAL_TTS_RETRIES; attempt++) {
         try {
-            return await synthesizeWithLocalHttpTts(text, url);
+            return await synthesizeWithLocalHttpTts(text, url, offline);
         }
         catch (error) {
             lastError = error;
@@ -167,10 +171,13 @@ async function synthesizeWithLocalHttpTtsWithRetry(text, url) {
     }
     throw lastError;
 }
-async function synthesizeWithHermes(text) {
+async function synthesizeWithHermes(text, offline = false) {
     const localTtsUrl = configuredLocalTtsUrl();
+    if (offline && (!localTtsUrl || new URL(localTtsUrl).origin !== 'http://127.0.0.1:18002')) {
+        throw new Error('Quant speech requires the local offline TTS service');
+    }
     if (localTtsUrl)
-        return await synthesizeWithLocalHttpTtsWithRetry(text, localTtsUrl);
+        return await synthesizeWithLocalHttpTtsWithRetry(text, localTtsUrl, offline);
     return await withTempDir(async (dir) => {
         const outputPath = path_1.default.join(dir, 'speech.wav');
         const script = [
